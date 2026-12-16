@@ -1,8 +1,8 @@
-# pytorch实现transformer
+# PyTorch实现transformer
 
 > 纸上得来终觉浅，绝知此事要躬行。
 
-学了那么多基础概念，最终的目的还是要把知识转化为生产力，这里不依赖AI，使用pytorch来实现transformer中的核心模块，包括：
+学了那么多基础概念，最终的目的还是要把知识转化为生产力，这里不依赖AI，使用PyTorch来实现transformer中的核心模块，包括：
 - 多头注意力机制
 - 前馈神经网络
 - 位置编码
@@ -21,9 +21,9 @@ import torch.nn as nn
 # 下面都是被mask掉的部分为1
 def get_len_mask(batch_size:int, max_len:int, feat_len:torch.Tensor, device:torch.device):
   """
-  首先要确定参数，padding mask无论是decoder还算encoder都需要的
+  首先要确定参数，padding mask无论是decoder还是encoder都需要的
   多个batch时，每个batch padding是不同的, 所以需要batch的数量和每个batch中的最大长度
-  返回的mask的shape为(seq_len,seq_len)，广播机制会自动适配attn score的形状
+  返回的 mask 形状为 (batch_size, max_len, max_len)，多头注意力中还要插入头维度
   device参数和这个函数的功能无关
   mask矩阵被mask掉的部分是0是1还需要看后面怎么使用
   """
@@ -42,7 +42,7 @@ def get_causal_mask(batch_size, max_len, device:torch.device):
 def get_cross_mask(batch_size,q_max_len:int,k_max_len,feat_len:torch.Tensor,device:torch.device):
   """
   交叉注意力，KV来自encoder，Q来自decoder。mask的是attn_score矩阵，即matmul(Q,Kt)
-  入参和padding mask不同的地方在于decoder和encoder的隐藏层维度不同
+  入参和padding mask不同的地方在于解码器的查询序列和编码器的键序列长度可能不同，feat_len 是源序列的有效长度
   """
   mask=torch.ones((batch_size,q_max_len,k_max_len),device=device)
   for i in range(batch_size):
@@ -69,19 +69,19 @@ $$
 - $i$ 是维度索引，偶数维用 sin，奇数维用 cos
 - $d_{model}$ 是 embedding 的维度
 
-每个维度的频率不同：低维度（$i$ 小）频率高，对位置的区分精细；高维度频率低，变化缓慢，用来编码远距离信息。相当于用不同波长的正弦波组合出每个位置的"指纹"。
+每对相邻的偶数维和奇数维共享一个频率，不同维度对的频率不同：低维度（$i$ 小）频率高，对位置的区分精细；高维度频率低，变化缓慢，用来编码远距离信息。相当于用不同波长的正弦波组合出每个位置的"指纹"。
 
-难度在于要习惯pytorch这种机制下的写法。。。一下子还真不好写出来
+难度在于要习惯PyTorch这种机制下的写法。。。一下子还真不好写出来
 
 ```python
 def pos_sinusoid_embedding(seq_len, d_model):
   """
-  该公式的必要参数只有seq len, 对应pos，和d_model,对应i
+  seq_len 决定位置数，d_model 决定每个位置的编码维度
   """
   embeddings=torch.zeros((seq_len,d_model)) # shape和input一致
   for i in range(d_model):
     f=torch.sin if i%2==0 else torch.cos
-    embeddings[:,i]=f(torch.arange(0,seq_len)/np.power(1e4,2*(i//2)/d_model))
+    embeddings[:,i]=f(torch.arange(0,seq_len)/10000 ** (2*(i//2)/d_model))
   return embeddings.float()
 ```
 
@@ -120,9 +120,10 @@ import torch.nn as nn
 import math
 
 class MultiHeadAttention(nn.Module):
-  def __init__(self,d_model,num_heads):
+  def __init__(self,d_model,num_heads,p=0.0):
     super().__init__()
     self.d_model=d_model
+    self.dropout=nn.Dropout(p)
     self.num_heads=num_heads
     assert d_model%num_heads==0
     self.d_k=d_model//num_heads
@@ -130,22 +131,26 @@ class MultiHeadAttention(nn.Module):
     self.WK=nn.Linear(d_model,d_model)
     self.WV=nn.Linear(d_model,d_model)
     self.Wout=nn.Linear(d_model,d_model)
-  def forward(self,X,mask):
-    batch_size,seq_len,_=X.shape
-    Q=self.WQ(X)
-    K=self.WK(X)
-    V=self.WV(X)
+  def forward(self,query,key,value,mask=None):
+    batch_size,seq_len,_=query.shape
+    key_len=key.size(1)
+    Q=self.WQ(query)
+    K=self.WK(key)
+    V=self.WV(value)
     Q=Q.view(batch_size,seq_len,self.num_heads,self.d_k).transpose(1,2)
-    K=K.view(batch_size,seq_len,self.num_heads,self.d_k).transpose(1,2)
-    V=V.view(batch_size,seq_len,self.num_heads,self.d_k).transpose(1,2)
+    K=K.view(batch_size,key_len,self.num_heads,self.d_k).transpose(1,2)
+    V=V.view(batch_size,key_len,self.num_heads,self.d_k).transpose(1,2)
     scores=torch.matmul(Q,K.transpose(-1,-2)) / math.sqrt(self.d_k)
     if mask is not None:
+      # (B, Q, K) -> (B, 1, Q, K)，各头共享同一个掩码
+      if mask.ndim == 3:
+        mask=mask.unsqueeze(1)
       scores=scores.masked_fill(mask,float('-inf'))
     scores=torch.softmax(scores,dim=-1)
     attn_w=torch.matmul(scores,V)
     attn_w=attn_w.transpose(1,2).reshape(batch_size,seq_len,self.d_model)
     out=self.Wout(attn_w)
-    return out
+    return self.dropout(out)
 ```
 ## FFN
 
@@ -171,7 +176,7 @@ class PoswiseFFN(nn.Module):
     self.dropout=nn.Dropout(p=p)
     self.relu=nn.ReLU(inplace=True)
   def forward(self,X):
-    # ffn就是两层的MLP，两个全连接夹一个激活曾
+    # ffn就是两层的MLP，两个全连接夹一个激活层
     out=self.fc1(X)
     out=self.relu(out)
     out=self.fc2(out)
@@ -180,7 +185,7 @@ class PoswiseFFN(nn.Module):
 
 ## 层归一化/残差
 
-这两个使用pytorch现成的模块，要注意调用的时机：
+这两个使用PyTorch现成的模块，要注意调用的时机：
 - 什么时候需要残差连接？网络层数太深，导致梯度消失/爆炸，使用残差连接可以有效缓解这个问题。
 - 什么时候需要层归一化？进行了大数值的变换后都需要进行归一化把数值分布拉回正常范围。
 
@@ -197,17 +202,16 @@ class ResidualLayerNorm(nn.Module):
     self.dropout=nn.Dropout(p=p)
   def forward(self,X,sublayer_output):
     # 残差连接就是简单的加法
-    return self.dropout(self.layernorm(X+sublayer_output))
+    return self.layernorm(X+self.dropout(sublayer_output))
 ```
-其实可直接在大的模块中顺便实现了：
+如果注意力和 FFN 内部已经在输出端做了 dropout，残差连接和层归一化可以直接写成：
 ```python
-out=self.norm1(residual+self.attn(X,mask))
-out=self.norm2(residual+self.ffn(out))
+out=self.norm1(X+self.attn(X,X,X,mask))
+out=self.norm2(out+self.ffn(out))
 ```
 ## 组装起来
 
-上面的代码在实现中是没有考虑到是decoder还是encoder的，并不能直接组装起来。比如attention模块中，QKV的来源是encoder和decoder的明显区别，在参数上同样要做区分。
-组装encoder-decoder，包括cross-attention：
+下面组装解码器。自注意力的 Q、K、V 都来自解码器，交叉注意力的 K、V 来自编码器。这里假设两端的隐藏维度相同。
 ```python
 import torch
 import torch.nn as nn

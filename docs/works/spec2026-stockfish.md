@@ -81,7 +81,7 @@ v15的stockfish，产品A和竞品B的性能使能架构特性后，产品A提�
 
 #### v15和v18版本的性能差距解释
 
-这里可以可以直接对比单线程下的性能变化。
+这里可以直接对比单线程下的性能变化。
 
 以产品A为例，采集测试用例的IPC，指令分布：
 |stockfish版本|instructions|cycles|IPC|sve ratio|
